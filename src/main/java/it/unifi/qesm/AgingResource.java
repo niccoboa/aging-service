@@ -25,11 +25,11 @@ public class AgingResource {
     // 1. Stato di Aging (Over-Usage): accumula il lavoro svolto dalla replica nel tempo
     private final AtomicLong totalUsageAccumulated = new AtomicLong(0);
 
-    // 2. Parametri del Bucket System (calibrati sui tempi "sani" osservati ~400ms)
+    // 2. Parametri del Bucket System calibrati sui tempi "sani" (~250ms con iterations ridotte)
     private final int M = 3;              // Numero di bucket (B_1 ... B_M)
     private final int D = 3;              // Profondità di ogni singolo bucket (Depth)
-    private final double MU = 400.0;      // Media tempo di risposta sistema sano (ms)
-    private final double SIGMA = 150.0;   // Deviazione standard sistema sano (ms)
+    private final double MU = 250.0;      // Media tempo di risposta sistema sano (ms)
+    private final double SIGMA = 80.0;    // Deviazione standard sistema sano (ms)
 
     // Stato corrente dei bucket per questa specifica replica
     private final AtomicInteger currentBucketIndex = new AtomicInteger(1); // Parte da B_1 (1..M)
@@ -40,7 +40,6 @@ public class AgingResource {
 
     @PostConstruct
     void initMetrics() {
-        // Esponiamo le metriche a Prometheus taggate con l'ID della singola replica (pod)
         Gauge.builder("aging_last_response_time_ms", lastResponseTimeMs, AtomicLong::get)
                 .tag("pod", podName)
                 .description("Ultimo tempo di risposta esatto registrato dalla singola replica (ms)")
@@ -75,8 +74,8 @@ public class AgingResource {
         // Accumuliamo l'aging (over-usage) in modo proporzionale al carico ricevuto
         long currentAgingFactor = totalUsageAccumulated.addAndGet(usage);
 
-        // Il carico computazionale dipende dal workload istantaneo (usage) + il degrado accumulato
-        long iterations = (usage * 300_000L) + (currentAgingFactor * 15_000L);
+        // Carico computazionale calibrato: ~150-350ms da sano, crescita graduale con l'aging
+        long iterations = (usage * 30_000L) + (currentAgingFactor * 1_500L);
         double dummyResult = 0;
 
         for (long i = 0; i < iterations; i++) {
@@ -90,12 +89,17 @@ public class AgingResource {
         // Aggiornamento sincronizzato del Bucket System
         updateBucket(durationMs);
 
-        return String.format(
-                "[%s] Req usage=%d (Accumulated=%d) | RespTime=%dms | Bucket=B%d (Tokens=%d/%d, Total=%d/%d) | Rejuv=%d | Checksum=%f\n",
+        String response = String.format(
+                "[%s] Req usage=%d (Accumulated=%d) | RespTime=%dms | Bucket=B%d (Tokens=%d/%d, Total=%d/%d) | Rejuv=%d | Checksum=%f%n",
                 podName, usage, currentAgingFactor, durationMs,
                 currentBucketIndex.get(), tokensInCurrentBucket.get(), D,
                 totalBucketLevel.get(), (M * D), rejuvenationTriggered.get(), dummyResult
         );
+
+        // Stampa su stdout per raccolta log per-replica con kubectl logs
+        System.out.print(response);
+
+        return response;
     }
 
     private synchronized void updateBucket(long responseTimeMs) {
@@ -132,7 +136,7 @@ public class AgingResource {
             }
         }
 
-        // Calcolo livello complessivo (da 0 a M*D) per una visualizzazione lineare su Prometheus/Grafana
+        // Calcolo livello complessivo (da 0 a M*D)
         int total = ((currentBucketIndex.get() - 1) * D) + tokensInCurrentBucket.get();
         totalBucketLevel.set(total);
     }
